@@ -25,7 +25,7 @@
 //! Each lane reads only the dwords its node's kind needs: 28 for a 32-bit
 //! box node, 16 for a 16-bit one, 10 for a triangle.
 
-use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
+use super::{Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, Tag, Term, V, Why, flags, pred};
 use crate::bvh;
 use crate::resource::BvhNodes;
 
@@ -161,6 +161,17 @@ impl<'a> Lower<'a> {
                     *w = self.i32_of(v)?;
                 }
                 let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
+                let hw_op = super::host_hw_bvh();
+                if hw_op != 0 {
+                    let ray_bits = &x[1 + usize::from(wide)..];
+                    let results = self.bvh_hw(
+                        low, high, pointer, ray_bits, &ray, sort, guard, hw_op,
+                    );
+                    for (k, &r) in results.iter().enumerate() {
+                        self.write(inst, Reg::V(dst + k as u8), r, guard);
+                    }
+                    return Ok(());
+                }
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
@@ -221,6 +232,208 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(dst + k as u8), r, guard);
         }
         Ok(())
+    }
+
+    /// Hardware BVH ray-node intersection via AMD D3D12 shader intrinsics
+    /// (`AmdExtD3DShaderIntrinsics_IntersectBvhNode`, opcode `0x22`).
+    ///
+    /// Translates the guest 64-bit node address to a 64-bit host GPU VA via
+    /// the page VA table (`t`[`super::shader::SLOT_MEMORY_VAS`] in
+    /// `ROOT_CBV_SPACE`), and falls back to software [`Self::bvh_boxes`] /
+    /// [`Self::bvh_triangle`] (recording faults in `SLOT_FAULTS`) for
+    /// unmapped, out-of-directory, partial, unaligned, or page-straddling
+    /// 128-byte box32 nodes.
+    #[allow(clippy::too_many_arguments)]
+    fn bvh_hw(
+        &mut self,
+        low: V,
+        high: V,
+        pointer: V,
+        ray_bits: &[V],
+        ray: &Ray,
+        sort: bool,
+        guard: Option<V>,
+        opcode: u8,
+    ) -> Vec<V> {
+        use super::super::shader::{MEMORY_PAGES, SLOT_MEMORY_VAS};
+
+        let zero = self.s.m.i32(0);
+        let i32t = self.s.t.i32;
+        let gate = self.begin_guarded(guard);
+        let head = self.cur;
+        let (k5, k6, k7) = (self.s.m.i32(5), self.s.m.i32(6), self.s.m.i32(7));
+        let kind = self.s.m.bin(head, Bin::And, pointer, k7);
+        let is_valid = self.s.m.cmp(head, pred::IULT, kind, k6);
+        let lookup_block = self.s.m.new_block();
+        let hw_block = self.s.m.new_block();
+        let sw_block = self.s.m.new_block();
+        let sw_box_block = self.s.m.new_block();
+        let sw_tri_block = self.s.m.new_block();
+        let join = self.s.m.new_block();
+        self.s
+            .m
+            .terminate(head, Term::CondBr(is_valid, lookup_block, join));
+
+        // Look up the 64-bit host GPU VA for this 64 KiB guest page.
+        self.cur = lookup_block;
+        let lc = lookup_block;
+        let (k16, k8) = (self.s.m.i32(16), self.s.m.i32(0xFF));
+        let page_lo = self.s.m.bin(lc, Bin::LShr, low, k16);
+        let page_hi = self.s.m.bin(lc, Bin::And, high, k8);
+        let page_hi = self.s.m.bin(lc, Bin::Shl, page_hi, k16);
+        let page = self.s.m.bin(lc, Bin::Or, page_lo, page_hi);
+        let last = self.s.m.i32(MEMORY_PAGES - 1);
+        let page = self
+            .s
+            .op(lc, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
+        self.s.m.tag(page, Tag::Clamp);
+        let vas = self.s.root_srv_handle(SLOT_MEMORY_VAS);
+        let (k3, iu, both, align) = (
+            self.s.m.i32(3),
+            self.s.m.undef(i32t),
+            self.s.m.i8(3),
+            self.s.m.i32(4),
+        );
+        let va_off = self.s.m.bin(lc, Bin::Shl, page, k3);
+        let loaded = self.s.op(
+            lc,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[vas, va_off, iu, both, align],
+        );
+        let f_lo = self.s.m.extract(lc, loaded, 0);
+        let va_lo = self.as_int(f_lo);
+        let f_hi = self.s.m.extract(lc, loaded, 1);
+        let va_hi = self.as_int(f_hi);
+
+        let mask16 = self.s.m.i32(0xFFFF);
+        let within = self.s.m.bin(lc, Bin::And, low, mask16);
+        let max_hi = self.s.m.i32(MEMORY_PAGES >> 16);
+        let in_dir = self.s.m.cmp(lc, pred::IULT, high, max_hi);
+        let va_or = self.s.m.bin(lc, Bin::Or, va_lo, va_hi);
+        let mapped = self.s.m.cmp(lc, pred::NE, va_or, zero);
+        let mask63 = self.s.m.i32(63);
+        let va_or_within = self.s.m.bin(lc, Bin::Or, va_lo, within);
+        let low6 = self.s.m.bin(lc, Bin::And, va_or_within, mask63);
+        let aligned = self.s.m.cmp(lc, pred::EQ, low6, zero);
+        let is_box32 = self.s.m.cmp(lc, pred::EQ, kind, k5);
+        let max_box32 = self.s.m.i32(0xFF80);
+        let max_node64 = self.s.m.i32(0xFFC0);
+        let max_within = self.s.m.select(lc, is_box32, max_box32, max_node64);
+        let fits_in_page = self.s.m.cmp(lc, pred::IULE, within, max_within);
+        let ok0 = self.s.m.bin(lc, Bin::And, mapped, in_dir);
+        let ok1 = self.s.m.bin(lc, Bin::And, aligned, fits_in_page);
+        let use_hw = self.s.m.bin(lc, Bin::And, ok0, ok1);
+        self.s
+            .m
+            .terminate(lc, Term::CondBr(use_hw, hw_block, sw_block));
+
+        // Hardware BVH4 intersection via AMD's shader-intrinsics magic UAV.
+        self.cur = hw_block;
+        let node_lo = self.s.m.bin(hw_block, Bin::Add, va_lo, within);
+        let carry_bit = self.s.m.cmp(hw_block, pred::IULT, node_lo, va_lo);
+        let carry = self.s.m.cast(hw_block, Cast::ZExt, carry_bit, i32t);
+        let node_hi = self.s.m.bin(hw_block, Bin::Add, va_hi, carry);
+        let k29 = self.s.m.i32(29);
+        let sh_lo = self.s.m.bin(hw_block, Bin::LShr, node_lo, k3);
+        let hi_bits = self.s.m.bin(hw_block, Bin::Shl, node_hi, k29);
+        let ptr_lo_raw = self.s.m.bin(hw_block, Bin::Or, sh_lo, hi_bits);
+        let ptr_lo = self.s.m.bin(hw_block, Bin::Or, ptr_lo_raw, kind);
+        let ptr_hi = self.s.m.bin(hw_block, Bin::LShr, node_hi, k3);
+
+        let amd_uav = self.s.amd_ext_handle();
+        let phase0 = self.s.m.i32(0x5000_0000 | u32::from(opcode));
+        let phase1 = self.s.m.i32(0x5100_0000 | u32::from(opcode));
+        // AmdExtIntersectBvhNodeFlag: BoxSortEnable (1) | ReturnBarycentrics (2),
+        // zero box growth (`0`).
+        let flags_val = self.s.m.i32(u32::from(sort) | 2);
+        let args: [V; 14] = [
+            ptr_lo,
+            ptr_hi,
+            ray_bits[0],
+            ray_bits[1],
+            ray_bits[2],
+            ray_bits[3],
+            ray_bits[4],
+            ray_bits[5],
+            ray_bits[6],
+            ray_bits[7],
+            ray_bits[8],
+            ray_bits[9],
+            flags_val,
+            zero,
+        ];
+        for (idx, &val) in args.iter().enumerate() {
+            let idx_c = self.s.m.i32(idx as u32);
+            self.s.op(
+                hw_block,
+                "atomicCompareExchange.i32",
+                Attr::NoUnwind,
+                i32t,
+                79,
+                &[amd_uav, phase0, iu, iu, idx_c, val],
+            );
+        }
+        let mut hw_res = [zero; 4];
+        for (idx, dst_val) in hw_res.iter_mut().enumerate() {
+            let idx_c = self.s.m.i32(idx as u32);
+            *dst_val = self.s.op(
+                hw_block,
+                "atomicCompareExchange.i32",
+                Attr::NoUnwind,
+                i32t,
+                79,
+                &[amd_uav, phase1, iu, iu, idx_c, zero],
+            );
+        }
+        self.s.m.terminate(hw_block, Term::Br(join));
+
+        // Software fallback for unmapped, partial, unaligned or page-straddling
+        // nodes (also records missing pages in `SLOT_FAULTS`).
+        self.cur = sw_block;
+        let (handle, byte, sw_mapped) = self.bvh_memory(low, high, None);
+        let sw_head = self.cur;
+        let at = NodeAt::Memory {
+            handle,
+            byte,
+            low,
+            high,
+            mapped: sw_mapped,
+        };
+        let k4 = self.s.m.i32(4);
+        let pair = self.s.m.bin(sw_head, Bin::And, pointer, k6);
+        let is_box = self.s.m.cmp(sw_head, pred::EQ, pair, k4);
+        self.s
+            .m
+            .terminate(sw_head, Term::CondBr(is_box, sw_box_block, sw_tri_block));
+        self.cur = sw_box_block;
+        let sw_boxes = self.bvh_boxes(at, kind, ray, sort);
+        let sw_box_end = self.cur;
+        self.s.m.terminate(sw_box_end, Term::Br(join));
+        self.cur = sw_tri_block;
+        let sw_tri = self.bvh_triangle(at, kind, ray);
+        let sw_tri_end = self.cur;
+        self.s.m.terminate(sw_tri_end, Term::Br(join));
+
+        self.cur = join;
+        let other = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        let mut results = Vec::with_capacity(4);
+        for k in 0..4 {
+            let phi = self.s.m.phi(join, i32t);
+            self.s.m.set_phi(
+                phi,
+                vec![
+                    (other[k], head),
+                    (hw_res[k], hw_block),
+                    (sw_boxes[k], sw_box_end),
+                    (sw_tri[k], sw_tri_end),
+                ],
+            );
+            results.push((phi, zero));
+        }
+        self.end_guarded(gate, &results)
     }
 
     /// Title memory at `low`/`high` for a node's bytes: the raw view of the

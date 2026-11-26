@@ -1664,6 +1664,12 @@ impl State {
             } else {
                 None
             };
+            if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY_VAS)
+                && memory.as_ref().and_then(|m| m.vas).is_none()
+            {
+                once!("a hardware BVH shader dropped: no page VA table");
+                return false;
+            }
             if let Some((param, dwords)) = stage.user_data {
                 // (A root signature holds 64 dwords.)
                 let mut room = [0u32; 64];
@@ -1715,6 +1721,22 @@ impl State {
                                     l.SetComputeRootShaderResourceView(param, m.directory);
                                 } else {
                                     l.SetGraphicsRootShaderResourceView(param, m.directory);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if srv && slot == victory_shader::emit::SLOT_MEMORY_VAS {
+                        // Ours: per-page host GPU virtual addresses for AMD
+                        // hardware BVH4 traversal.
+                        if let Some(vas) = memory.as_ref().and_then(|m| m.vas) {
+                            // SAFETY: an open list; the VA table lives as
+                            // long as the process and the list holds it.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, vas);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, vas);
                                 }
                             }
                         }
@@ -1788,6 +1810,23 @@ impl State {
                     if let Some(m) = &memory {
                         // SAFETY: an open list; the buffer lives as long as
                         // the process and the list holds it.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, m.faults);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, m.faults);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if slot == victory_shader::emit::SLOT_AMD_EXT {
+                    // AMD's driver intercepts `u0, space2147420894` at PSO
+                    // compile time; passing the live `m.faults` VA satisfies
+                    // D3D12 root validation.
+                    if let Some(m) = &memory {
+                        // SAFETY: an open list; the faults buffer lives as
+                        // long as the process and the list holds it.
                         unsafe {
                             if compute {
                                 l.SetComputeRootUnorderedAccessView(param, m.faults);

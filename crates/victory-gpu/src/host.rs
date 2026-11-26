@@ -61,6 +61,10 @@ pub(crate) struct Host {
     /// no sampler heap ([`fallback_heaps`]).
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
     fallback_sampler: OnceLock<Option<ID3D12DescriptorHeap>>,
+    /// Active AMD D3D12 shader-intrinsics extension keeping hardware BVH
+    /// ray-node intersection enabled for the lifetime of `device`
+    /// (`VICTORY_HW_BVH=1`).
+    _amd_ext: Option<victory_shader::emit::host::AmdExtGuard>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1009,7 +1013,8 @@ fn create() -> windows::core::Result<Host> {
         // Diagnostics: the software adapter, on which a shader's wild access
         // is an access violation in this process (a crash report with the
         // address and instruction) instead of a GPU fault and driver reset.
-        if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP") {
+        let warp = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP");
+        if warp {
             let adapter = warp_adapter()?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
@@ -1019,6 +1024,27 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        let amd_ext = if !warp && victory_shader::emit::hw_bvh_switch() {
+            match victory_shader::emit::host::enable_amd_bvh(&device) {
+                Some(guard) => {
+                    victory_shader::emit::set_host_hw_bvh(guard.opcode);
+                    tracing::info!(
+                        opcode = format_args!("{:#04x}", guard.opcode),
+                        support = format_args!("{:#04x}", guard.support_code),
+                        "AMD hardware BVH ray-node intersection enabled (VICTORY_HW_BVH=1)"
+                    );
+                    Some(guard)
+                }
+                None => {
+                    tracing::warn!(
+                        "VICTORY_HW_BVH=1 requested, but AMD IntersectBvhNode extension is unavailable on this adapter; using software BVH"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -1120,6 +1146,7 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
+            _amd_ext: amd_ext,
         })
     }
 }

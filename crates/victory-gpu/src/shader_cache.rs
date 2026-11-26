@@ -146,6 +146,11 @@ fn build() -> [u8; 32] {
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
+    let hw_bvh = victory_shader::emit::host_hw_bvh_opcode();
+    if hw_bvh != 0 {
+        hash.update(b"VICTORY_HW_BVH=1");
+        hash.update(&[hw_bvh]);
+    }
     *hash.finalize().as_bytes()
 }
 

@@ -146,6 +146,9 @@ struct Packed {
 struct Memory {
     /// The CPU's entries (number, offset), and the copy shaders read.
     directory: (*mut u32, Arc<Shadow>),
+    /// Parallel page GPU VA table (low, high) for AMD hardware BVH
+    /// (`VICTORY_HW_BVH=1`), allocated only when active.
+    vas: Option<(*mut u32, Arc<Shadow>)>,
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`.
     copies: Vec<Arc<Shadow>>,
@@ -214,6 +217,7 @@ static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
+    pub(crate) vas: Option<u64>,
     pub(crate) faults: u64,
     /// The view heap slot of the null view; copy `n`'s view is `n` further.
     pub(crate) base: u32,
@@ -227,6 +231,15 @@ impl Memory {
         let entries = crate::upload::reserve(bytes as usize)?;
         let directory = crate::shadow::by_address(entries as u64, bytes)?;
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
+        let vas = if victory_shader::emit::host_hw_bvh_active() {
+            let entries = crate::upload::reserve(bytes as usize)?;
+            let shadow = crate::shadow::by_address(entries as u64, bytes)?;
+            crate::host::name(&shadow.buffer, || "title memory by address: page VAs".into());
+            tracing::info!("title memory by address: page VA table ready for AMD hardware BVH");
+            Some((entries as *mut u32, shadow))
+        } else {
+            None
+        };
         let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
         // SAFETY: a fresh mapping of at least that many bytes.
@@ -236,6 +249,7 @@ impl Memory {
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
         Some(Memory {
             directory: (entries as *mut u32, directory),
+            vas,
             faults: (faults, data.cast::<u32>(), gpu),
             copies: Vec::new(),
             numbers: HashMap::new(),
@@ -266,6 +280,43 @@ impl Memory {
         debug_assert!(page < u64::from(MEMORY_PAGES));
         // SAFETY: inside the directory.
         unsafe { self.directory.0.add(page as usize * 2) }
+    }
+
+    /// The VA table's entry of `page`, if AMD hardware BVH is active.
+    fn va_entry(&self, page: u64) -> Option<*mut u32> {
+        debug_assert!(page < u64::from(MEMORY_PAGES));
+        let (entries, _) = self.vas.as_ref()?;
+        // SAFETY: inside the VA table (`MEMORY_PAGES` entries of two dwords).
+        Some(unsafe { entries.add(page as usize * 2) })
+    }
+
+    /// Records the 64-bit host GPU virtual address for `page`, if the VA table
+    /// is active.
+    fn set_va(&self, page: u64, copy: usize, offset: u64) {
+        let Some(entry) = self.va_entry(page) else {
+            return;
+        };
+        let shadow = &self.copies[copy];
+        let (start, len) = shadow.span();
+        let va = page_va(shadow.gpu(start), len, offset);
+        // SAFETY: an entry of the VA table, under the mutex.
+        unsafe {
+            entry.add(1).write_volatile((va >> 32) as u32);
+            entry.write_volatile(va as u32);
+        }
+    }
+
+    /// Clears the host GPU virtual address for `page`, if the VA table is
+    /// active.
+    fn clear_va(&self, page: u64) {
+        let Some(entry) = self.va_entry(page) else {
+            return;
+        };
+        // SAFETY: an entry of the VA table, under the mutex.
+        unsafe {
+            entry.write_volatile(0);
+            entry.add(1).write_volatile(0);
+        }
     }
 
     /// The place in `copies` of the copy that holds `page`, if one does.
@@ -347,6 +398,7 @@ impl Memory {
                     // SAFETY: an entry of the directory.
                     if unsafe { entry.read() } == 0 {
                         close(entry, n, at - first);
+                        self.set_va(at / PAGE, n, at - first);
                     }
                     at += PAGE;
                 }
@@ -354,6 +406,7 @@ impl Memory {
             // SAFETY: as above.
             if unsafe { self.entry(page).read() } == 0 {
                 close(self.entry(page), n, start - shadow.span().0);
+                self.set_va(page, n, start - shadow.span().0);
             }
             return true;
         }
@@ -365,6 +418,7 @@ impl Memory {
             {
                 self.windows += 1;
                 fill(self.entry(page), n, 0);
+                self.set_va(page, n, 0);
                 return true;
             }
             return false;
@@ -406,7 +460,9 @@ impl Memory {
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
         self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
-        fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        let offset = at as u64 - self.copies[copy].span().0;
+        fill(self.entry(page), copy, offset);
+        self.set_va(page, copy, offset);
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -421,6 +477,10 @@ impl Memory {
                 self.pages.remove(&page);
                 // SAFETY: an entry of the directory, under the mutex.
                 unsafe { self.entry(page).write_volatile(0) };
+                self.clear_va(page);
+                if let Some(va_ptr) = self.va_entry(page) {
+                    crate::watch::wrote(va_ptr as usize, 8);
+                }
             }
         }
         self.stats.gone += 1;
@@ -626,6 +686,9 @@ impl Memory {
         };
         self.hold(page, at, copy);
         crate::watch::wrote(self.entry(page) as usize, 8);
+        if let Some(va_ptr) = self.va_entry(page) {
+            crate::watch::wrote(va_ptr as usize, 8);
+        }
         self.take(page, 0, PAGE as usize, true);
         true
     }
@@ -746,6 +809,10 @@ impl Memory {
     fn bring_up(&self, list: &HostList) {
         let (start, len) = self.directory.1.span();
         self.directory.1.refresh(list, start, len);
+        if let Some((_, vas)) = &self.vas {
+            let (start, len) = vas.span();
+            vas.refresh(list, start, len);
+        }
         for shadow in &self.copies {
             let (start, len) = shadow.span();
             shadow.refresh(list, start, len);
@@ -854,6 +921,20 @@ fn fill(entry: *mut u32, n: usize, offset: u64) {
         entry.add(1).write_volatile(offset as u32);
         entry.write_volatile(n as u32 + 1);
     }
+}
+
+/// Host GPU virtual address of a whole 64 KiB page at `offset` in a copy
+/// starting at `copy_gpu_start` of length `copy_len`, or `0` if the page is
+/// partial, overflows, is unaligned for 64-byte BVH nodes, or resolves to 0.
+fn page_va(copy_gpu_start: u64, copy_len: u64, offset: u64) -> u64 {
+    if !offset.checked_add(PAGE).is_some_and(|end| end <= copy_len) {
+        return 0;
+    }
+    let va = copy_gpu_start.wrapping_add(offset);
+    if va == 0 || va & 63 != 0 {
+        return 0;
+    }
+    va
 }
 
 /// The bytes of a packed structure whose first two dwords these are: the
@@ -1065,6 +1146,7 @@ pub(crate) fn ready(
     let directory = &m.directory.1;
     Some(Ready {
         directory: directory.gpu(directory.span().0),
+        vas: m.vas.as_ref().map(|(_, v)| v.gpu(v.span().0)),
         faults: m.faults.2,
         base,
     })
@@ -1300,5 +1382,23 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    #[test]
+    fn page_va_requires_whole_aligned_page() {
+        let base = 0x1_0000_0000u64;
+        // Whole 64 KiB pages aligned to 64 bytes yield their host GPU VA.
+        assert_eq!(page_va(base, 2 * PAGE, 0), base);
+        assert_eq!(page_va(base, 2 * PAGE, PAGE), base + PAGE);
+        assert_eq!(page_va(base, PAGE + 64, 64), base + 64);
+        // Partial or overflowing pages fall back to 0.
+        assert_eq!(page_va(base, PAGE - 1, 0), 0);
+        assert_eq!(page_va(base, PAGE + 64, 128), 0);
+        assert_eq!(page_va(base, 2 * PAGE, u64::MAX), 0);
+        // Unaligned pages (< 64-byte alignment) fall back to 0.
+        assert_eq!(page_va(base + 32, 2 * PAGE, 0), 0);
+        assert_eq!(page_va(base, 2 * PAGE, 32), 0);
+        // Zero VA falls back to 0.
+        assert_eq!(page_va(0, PAGE, 0), 0);
     }
 }

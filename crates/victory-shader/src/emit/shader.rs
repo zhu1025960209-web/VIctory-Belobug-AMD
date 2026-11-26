@@ -65,6 +65,17 @@ pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// The root SRV `t<SLOT_MEMORY_VAS>` in [`ROOT_CBV_SPACE`] of a shader using
+/// AMD's hardware BVH ray-node intersection (`VICTORY_HW_BVH=1`):
+/// [`MEMORY_PAGES`] entries of two dwords holding the 64-bit host GPU virtual
+/// address of each 64 KiB page (0 when unmapped, partial or unaligned).
+pub const SLOT_MEMORY_VAS: u8 = 252;
+/// Sentinel slot in [`super::HostShader::root_uavs`] representing AMD's D3D12
+/// shader-intrinsics magic UAV (`u0` in [`AMD_EXT_SPACE`]).
+pub const SLOT_AMD_EXT: u8 = 252;
+/// Register space of AMD's D3D12 shader-intrinsics magic UAV (`u0`), used to
+/// invoke `AmdExtD3DShaderIntrinsics_IntersectBvhNode`.
+pub const AMD_EXT_SPACE: u32 = 2_147_420_894;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -445,6 +456,32 @@ impl Shader {
         h
     }
 
+    /// The handle of AMD's shader-intrinsics magic UAV (`u0` in
+    /// [`AMD_EXT_SPACE`]), made in the entry block and recorded under
+    /// [`SLOT_AMD_EXT`] in `root_uavs`.
+    pub fn amd_ext_handle(&mut self) -> V {
+        if let Some(&(_, h)) = self.root_uavs.iter().find(|r| r.0 == SLOT_AMD_EXT) {
+            return h;
+        }
+        let r = self.m.i32(0);
+        let bind = [r, r, self.m.i32(AMD_EXT_SPACE), self.m.i8(1)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.root_uavs.push((SLOT_AMD_EXT, h));
+        h
+    }
+
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set).
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
@@ -709,6 +746,11 @@ impl Shader {
                 let no = self.m.md_value(no);
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
+                    let (space, reg) = if slot == SLOT_AMD_EXT {
+                        (AMD_EXT_SPACE, 0)
+                    } else {
+                        (ROOT_CBV_SPACE, u32::from(slot))
+                    };
                     // Id, variable, name, space, lower bound, range size,
                     // shape (11: raw buffer), globally coherent, counter,
                     // rasterizer ordered, no extra properties.
@@ -716,8 +758,8 @@ impl Shader {
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, space)),
+                        Some(i32c(&mut self, reg)),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
                         Some(no),
@@ -728,8 +770,8 @@ impl Shader {
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 7,
-                        space: ROOT_CBV_SPACE,
-                        register: u32::from(slot),
+                        space,
+                        register: reg,
                         dxil_kind: 11,
                     });
                 }
